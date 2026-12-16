@@ -65,6 +65,8 @@ class Surface:
         self.leds, self.faders, self.digits = {}, {}, [" "] * 10
         self.last_rx = 0.0
         self.lcd_writes = 0
+        self.flips = {}  # record-ready LEDs blink, so remember when they changed
+        self.since = 0.0
         self.buf = b""
         self.midi = None
         self.lockfile = None
@@ -73,7 +75,7 @@ class Surface:
     def names(self):
         """Track names; while Logic overlays a label such as 'Volume' or 'Mute', keep the last good ones."""
         row = [self.cell(0, c) for c in range(1, 9)]
-        overlay = re.search(r"Volume|Mute|Solo|Selezio|Selecti|Pan/Sur|aramete|^Ins1Pl|^LoCutF|^Pan +-",
+        overlay = re.search(r"Volume|Mute|Solo|Abilita|Record|Selezio|Selecti|Pan/Sur|aramete|^Ins1Pl|^LoCutF|^Pan +-",
                             self.lcd[:56].decode("latin-1"))
         if not overlay:
             self.known_names = row
@@ -89,6 +91,7 @@ class Surface:
             self.lockfile.close()
             raise RuntimeError("Another session already controls Logic through this server.")
         self.midi = Midi(PORT, self.feed)
+        self.since = time.time()
 
     def feed(self, data):
         """Parse a stream of MIDI bytes coming from Logic (sysex may be split)."""
@@ -124,7 +127,10 @@ class Surface:
     def _short(self, m):
         kind = m[0] & 0xF0
         if kind in (0x90, 0x80):
-            self.leds[m[1]] = m[2] if kind == 0x90 else 0
+            value = m[2] if kind == 0x90 else 0
+            if m[1] < 8 and bool(value) != bool(self.leds.get(m[1], 0)):
+                self.flips[m[1]] = [t for t in self.flips.get(m[1], []) if time.time() - t < 3] + [time.time()]
+            self.leds[m[1]] = value
         elif kind == 0xE0:
             self.faders[m[0] & 0x0F] = m[1] | (m[2] << 7)
         elif kind == 0xB0 and 0x40 <= m[1] <= 0x49:
@@ -168,15 +174,28 @@ def lit(note):
     return S.leds.get(note, 0) > 0
 
 
+BLINK_WINDOW = 1.8
+
+
+def arm_state(ch):
+    """'armed' (LED blinking), 'ready' (steady: selected track records anyway) or 'off'."""
+    time.sleep(max(0, S.since + BLINK_WINDOW - time.time()))
+    now = time.time()
+    if len([t for t in S.flips.get(ch - 1, []) if now - t < BLINK_WINDOW]) >= 2:
+        return "armed"
+    return "ready" if lit(ch - 1) else "off"
+
+
 def status(_):
     S.require()
+    arms = {c: arm_state(c) for c in range(1, 9)}
     names = S.names()
     return {
         "time_display": "".join(S.digits).strip(),
         "playing": lit(0x5E), "recording": lit(0x5F),
         "channels": [{
             "channel": c, "name": names[c - 1], "lcd_value": S.cell(1, c),
-            "armed": lit(c - 1), "solo": lit(0x08 + c - 1), "muted": lit(0x10 + c - 1),
+            "armed": arms[c] == "armed", "record_ready": arms[c] == "ready", "solo": lit(0x08 + c - 1), "muted": lit(0x10 + c - 1),
             "selected": lit(0x18 + c - 1), "fader_raw": S.faders.get(c - 1),
         } for c in range(1, 9)],
         "seconds_since_last_message": round(time.time() - S.last_rx, 1),
@@ -203,9 +222,19 @@ def channel(a):
         raise ValueError("channel must be 1-8 (use bank to reach others)")
     note = CHANNEL[kind] + ch - 1
     name = S.names()[ch - 1]
+    if kind == "arm":
+        state = arm_state(ch)
+        if want is None or bool(want) != (state == "armed"):
+            S.press(note)
+            time.sleep(BLINK_WINDOW + 1.2)  # blinking starts with a delay
+            state = arm_state(ch)
+        return {"channel": ch, "name": name, "arm": state == "armed", "state": state}
     if want is None or bool(want) != lit(note):
+        expected = not lit(note)
         S.press(note)
-        time.sleep(0.2)
+        deadline = time.time() + 2.5  # Logic may take a moment to update the LED
+        while lit(note) != expected and time.time() < deadline:
+            time.sleep(0.05)
     return {"channel": ch, "name": name, kind: lit(note)}
 
 

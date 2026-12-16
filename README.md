@@ -30,7 +30,7 @@ Parameter names are the abbreviations Logic sends to the control surface (for ex
 ## Status
 | Tested with real Logic | Tested only with the simulator |
 |---|---|
-| track status, mute, volume in dB, go to start, select, list inserts, read and set EQ / plug-in parameters | play, record, save, bank scrolling, arm, solo |
+| track status, mute, volume in dB, go to start, select, list inserts, read and set EQ / plug-in parameters, play, stop, record, save, bank scrolling, arm, solo | rewind, forward |
 
 Run the simulator tests with `python3 test.py` (macOS only; does not need Logic).
 
