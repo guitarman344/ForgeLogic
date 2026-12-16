@@ -21,17 +21,21 @@ Only one running instance can control Logic at a time.
 
 ## Tools
 `logic_status`, `logic_transport`, `logic_channel`, `logic_bank`, `logic_set_volume`,
+`logic_inserts`, `logic_parameters`, `logic_set_parameter` (channel EQ and inserted plug-ins),
 `logic_save`, `analyze_audio`, `backup_project`
+
+Parameter names are the abbreviations Logic sends to the control surface (for example `Pea4Ga`,
+`Thrs`, `Respns`). Inserting or removing plug-ins is not supported.
 
 ## Status
 | Tested with real Logic | Tested only with the simulator |
 |---|---|
-| track status, mute, volume in dB, go to start | play, record, save, bank scrolling, arm, solo, select |
+| track status, mute, volume in dB, go to start, select, list inserts, read and set EQ / plug-in parameters | play, record, save, bank scrolling, arm, solo |
 
 Run the simulator tests with `python3 test.py` (macOS only; does not need Logic).
 
 ## Limits
-Plug-ins, import and bounce are not supported.
+Import, bounce and region editing are not supported.
 
 ---
 Not affiliated with or endorsed by Apple or Mackie. Logic Pro and Mackie Control are

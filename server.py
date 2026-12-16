@@ -73,7 +73,9 @@ class Surface:
     def names(self):
         """Track names; while Logic overlays a label such as 'Volume' or 'Mute', keep the last good ones."""
         row = [self.cell(0, c) for c in range(1, 9)]
-        if not {"Volume", "Mute", "Solo"} & set(row):
+        overlay = re.search(r"Volume|Mute|Solo|Selezio|Selecti|Pan/Sur|aramete|^Ins1Pl|^LoCutF|^Pan +-",
+                            self.lcd[:56].decode("latin-1"))
+        if not overlay:
             self.known_names = row
         return self.known_names
 
@@ -143,6 +145,7 @@ class Surface:
             time.sleep(1.0)
             self.press(0x30)
             time.sleep(2.0)
+        self.names()
         if not self.last_rx:
             raise RuntimeError(
                 "Logic has not talked to the surface. In Logic: Control Surfaces > Setup > New > Install > "
@@ -268,6 +271,214 @@ def set_volume(a):
     return {"channel": ch, "name": name, "db": got}
 
 
+# ---------------------------------------------------------------- plug-ins and EQ
+ASSIGN_PAN, ASSIGN_PLUGIN, ASSIGN_EQ = 0x2A, 0x2B, 0x2C
+PAGE_PREV, PAGE_NEXT = 0x62, 0x63
+
+
+def row(i):
+    return S.lcd[i * 56:(i + 1) * 56].decode("latin-1")
+
+
+def settle(quiet=0.4, timeout=4.0):
+    """Wait until Logic stops redrawing and the transient 'Page n/m' overlay is gone."""
+    end, seen, since = time.time() + timeout, None, time.time()
+    while time.time() < end:
+        if S.lcd_writes != seen:
+            seen, since = S.lcd_writes, time.time()
+        elif time.time() - since >= quiet and not re.search(r"ge \d+/\d+", row(0)):
+            return
+        time.sleep(0.05)
+
+
+def cells():
+    return [(S.cell(0, c), S.cell(1, c)) for c in range(1, 9)]
+
+
+def home():
+    """Back to the multi-channel pan view, where names and volumes are shown."""
+    for _ in range(3):
+        S.press(ASSIGN_PAN)
+        settle()
+        if not (S.cell(0, 1) == "Pan" and S.cell(0, 2) == "-"):
+            return
+
+
+def select(ch):
+    if not 1 <= ch <= 8:
+        raise ValueError("channel must be 1-8 (use logic_bank to reach others)")
+    name = S.names()[ch - 1]
+    if not lit(CHANNEL["select"] + ch - 1):
+        S.press(CHANNEL["select"] + ch - 1)
+        settle()
+    if not lit(CHANNEL["select"] + ch - 1):
+        raise RuntimeError("Logic did not select channel %d." % ch)
+    return name
+
+
+def open_inserts():
+    for _ in range(3):
+        S.press(ASSIGN_PLUGIN)
+        settle()
+        if S.cell(0, 1) == "Ins1Pl":
+            return [S.cell(1, c) for c in range(1, 9)]
+    raise RuntimeError("Could not open the insert view.")
+
+
+def open_editor(ch, target):
+    """Open the parameter pages of 'eq' or of an insert slot. Never touches an empty slot."""
+    home()
+    name = select(ch)
+    slots = open_inserts()
+    if str(target).lower() == "eq":
+        if not any("EQ" in x for x in slots):
+            raise RuntimeError("No EQ inserted on this track (inserts: %s)." % slots)
+        for _ in range(3):
+            S.press(ASSIGN_EQ)
+            settle()
+            if S.cell(0, 1) != "Ins1Pl" and S.cell(0, 2) == "LoCutS":
+                break
+            for _ in range(4):  # the EQ view may open on a later page
+                S.press(PAGE_PREV)
+            settle()
+            if S.cell(0, 2) == "LoCutS":
+                break
+        else:
+            raise RuntimeError("Could not open the EQ parameters.")
+    else:
+        slot = int(target)
+        if not 1 <= slot <= 8 or slots[slot - 1] in ("", "--"):
+            raise ValueError("no plug-in in slot %s (inserts: %s)" % (target, slots))
+        S.press(0x20 + slot - 1)
+        settle()
+        if S.cell(0, 1) == "Ins1Pl":
+            raise RuntimeError("Could not open the plug-in in slot %d." % slot)
+    for _ in range(12):
+        S.press(PAGE_PREV)
+    settle()
+    return name
+
+
+def pages():
+    """Yield each parameter page, leaving it on screen for the caller."""
+    previous = None
+    for _ in range(16):
+        now = cells()
+        if now == previous:
+            return
+        previous = now
+        yield now
+        S.press(PAGE_NEXT)
+        settle()
+
+
+def number(text):
+    m = re.search(r"[-+]?\d+(?:\.\d+)?", text.replace(",", "."))
+    return float(m.group()) if m else None
+
+
+def turn(col, ticks):
+    """Rotate the V-pot under column col (0-7); positive is clockwise."""
+    seen = S.lcd_writes
+    n = min(15, abs(ticks))
+    S.midi.send(bytes([0xB0, 0x10 + col, n if ticks > 0 else 0x40 | n]))
+    end = time.time() + 0.6
+    while S.lcd_writes == seen and time.time() < end:
+        time.sleep(0.02)
+    time.sleep(0.15)
+    return S.cell(1, col + 1)
+
+
+def seek(col, wanted):
+    """Turn the knob until the LCD shows the wanted value. Returns (reached, shown)."""
+    now = S.cell(1, col + 1)
+    goal = number(wanted)
+    if goal is None or number(now) is None:  # switches and lists: step through both directions
+        for direction in (1, -1):
+            stuck = 0
+            for _ in range(60):
+                if now.lower() == wanted.lower():
+                    return True, now
+                new = turn(col, direction)
+                stuck = stuck + 1 if new == now else 0
+                now = new
+                if stuck >= 4:
+                    break
+        return now.lower() == wanted.lower(), now
+    per_tick, ticks, stuck = None, 0, 0
+    for _ in range(80):
+        value = number(now)
+        if value is None:
+            return False, now
+        error = goal - value
+        if abs(error) < 1e-9:
+            return True, now
+        if per_tick:
+            ticks = max(1, min(15, int(abs(error) / per_tick)))
+        else:
+            ticks = 1
+        ticks = ticks if error > 0 else -ticks
+        new = turn(col, ticks)
+        after = number(new)
+        if after is not None and after != value:
+            per_tick = abs(after - value) / abs(ticks)
+            stuck = 0
+            # stepped past the goal by a single tick: keep the nearer of the two
+            if abs(ticks) == 1 and (goal - after) * error < 0:
+                if abs(goal - after) <= abs(error):
+                    return True, new
+                return True, turn(col, -ticks)
+        else:
+            stuck += 1
+            if stuck >= 6:
+                return False, new
+        now = new
+    return False, now
+
+
+def list_inserts(a):
+    S.require()
+    home()
+    name = select(int(a["channel"]))
+    slots = open_inserts()
+    home()
+    return {"track": name, "inserts": {i + 1: v for i, v in enumerate(slots) if v not in ("", "--")}}
+
+
+def read_parameters(a):
+    S.require()
+    try:
+        name = open_editor(int(a["channel"]), a["target"])
+        found = [[{"name": n, "value": v} for n, v in page if n] for page in pages()]
+    finally:
+        home()
+    return {"track": name, "target": a["target"], "pages": found}
+
+
+def set_parameter(a):
+    S.require()
+    wanted_name, value = a["name"].strip().lower(), str(a["value"]).strip()
+    nth = int(a.get("occurrence", 1))
+    try:
+        track = open_editor(int(a["channel"]), a["target"])
+        count = 0
+        for page in pages():
+            for col, (n, before) in enumerate(page):
+                if n.lower() != wanted_name:
+                    continue
+                count += 1
+                if count < nth:
+                    continue
+                reached, shown = seek(col, value)
+                if not reached:
+                    restored = seek(col, before)[1]
+                    raise RuntimeError("Could not set %s to %r (got %r); restored to %r." % (n, value, shown, restored))
+                return {"track": track, "parameter": n, "before": before, "after": shown}
+        raise ValueError("parameter %r not found; use logic_parameters to see the names" % a["name"])
+    finally:
+        home()
+
+
 def save(_):
     S.require()
     S.press(0x50)
@@ -321,6 +532,15 @@ TOOLS = {
     "logic_bank": (bank, "Scroll the 8 visible channels.", obj({"direction": {"enum": list(BANK)}}, ["direction"])),
     "logic_set_volume": (set_volume, "Set a visible channel's fader to a dB value.",
                          obj({"channel": {"type": "integer"}, "db": {"type": "number"}}, ["channel", "db"])),
+    "logic_inserts": (list_inserts, "Plug-ins inserted on a visible channel.",
+                      obj({"channel": {"type": "integer"}}, ["channel"])),
+    "logic_parameters": (read_parameters, "All parameters of the channel EQ ('eq') or of the plug-in in slot 1-8.",
+                         obj({"channel": {"type": "integer"}, "target": {"type": "string"}}, ["channel", "target"])),
+    "logic_set_parameter": (set_parameter,
+                            "Set one EQ or plug-in parameter to a value as shown by logic_parameters (nearest step).",
+                            obj({"channel": {"type": "integer"}, "target": {"type": "string"},
+                                 "name": {"type": "string"}, "value": {"type": "string"},
+                                 "occurrence": {"type": "integer"}}, ["channel", "target", "name", "value"])),
     "logic_save": (save, "Press the surface's Save button.", obj({})),
     "analyze_audio": (analyze_audio, "Peak, clipping, singing level and noise floor of an audio file.",
                       obj({"path": {"type": "string"}}, ["path"])),
