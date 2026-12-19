@@ -19,6 +19,15 @@ state over MIDI, so it stays responsive.
 
 Only one running instance can control Logic at a time.
 
+## Screenshots
+Control Surfaces setup in Logic: Mackie Control with input and output port set to "Claude Logic".
+
+![Control Surfaces setup](docs/setup.png)
+
+The tracks that `logic_status` reports (channels 1-5 here) are the strips of the Logic mixer.
+
+![Logic mixer](docs/mixer.png)
+
 ## Tools
 `logic_status`, `logic_transport`, `logic_channel`, `logic_bank`, `logic_set_volume`,
 `logic_inserts`, `logic_parameters`, `logic_set_parameter` (channel EQ and inserted plug-ins),
